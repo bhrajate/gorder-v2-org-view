@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"github.com/Nicknamezz00/gorder-v2/common/broker"
+	"github.com/Nicknamezz00/gorder-v2/common/consts"
 	"github.com/Nicknamezz00/gorder-v2/common/entity"
 	"github.com/Nicknamezz00/gorder-v2/common/logging"
 	"github.com/gin-gonic/gin"
@@ -86,7 +87,7 @@ func (h *PaymentHandler) handleWebhook(c *gin.Context) {
 				Body: entity.NewOrder(
 					session.Metadata["orderID"],
 					session.Metadata["customerID"],
-					string(stripe.CheckoutSessionPaymentStatusPaid),
+					consts.OrderStatusPaid,
 					session.Metadata["paymentLink"],
 					items,
 				),
