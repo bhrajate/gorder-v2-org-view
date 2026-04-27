@@ -18,32 +18,46 @@ const (
 	amqpRetryHeaderKey = "x-retry-count"
 )
 
-var (
-	maxRetryCount = viper.GetInt64("rabbitmq.max-retry")
-)
+// maxRetryCount is looked up lazily from viper on first call to HandleRetry
+// to avoid reading config at package init time.
+func getMaxRetryCount() int64 {
+	return viper.GetInt64("rabbitmq.max-retry")
+}
 
-func Connect(user, password, host, port string) (*amqp.Channel, func() error) {
+// Connect dials RabbitMQ and declares the exchanges / dead-letter infrastructure
+// used by the project. It returns the open channel, a closer that shuts down
+// the underlying connection, and an error if any step fails.
+//
+// Callers MUST check the returned error and decide how to react (retry, exit,
+// etc.). Previous versions of this helper called logrus.Fatal internally, which
+// made it impossible to run cleanup code or coordinate graceful shutdown.
+func Connect(user, password, host, port string) (*amqp.Channel, func() error, error) {
 	address := fmt.Sprintf("amqp://%s:%s@%s:%s", user, password, host, port)
 	conn, err := amqp.Dial(address)
 	if err != nil {
-		logrus.Fatal(err)
+		return nil, nil, fmt.Errorf("rabbitmq dial %s: %w", host, err)
 	}
 	ch, err := conn.Channel()
 	if err != nil {
-		logrus.Fatal(err)
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("rabbitmq open channel: %w", err)
 	}
-	err = ch.ExchangeDeclare(EventOrderCreated, "direct", true, false, false, false, nil)
-	if err != nil {
-		logrus.Fatal(err)
+	if err := ch.ExchangeDeclare(EventOrderCreated, "direct", true, false, false, false, nil); err != nil {
+		_ = ch.Close()
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("declare exchange %s: %w", EventOrderCreated, err)
 	}
-	err = ch.ExchangeDeclare(EventOrderPaid, "fanout", true, false, false, false, nil)
-	if err != nil {
-		logrus.Fatal(err)
+	if err := ch.ExchangeDeclare(EventOrderPaid, "fanout", true, false, false, false, nil); err != nil {
+		_ = ch.Close()
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("declare exchange %s: %w", EventOrderPaid, err)
 	}
-	if err = createDLX(ch); err != nil {
-		logrus.Fatal(err)
+	if err := createDLX(ch); err != nil {
+		_ = ch.Close()
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("declare dlx: %w", err)
 	}
-	return ch, conn.Close
+	return ch, conn.Close, nil
 }
 
 func createDLX(ch *amqp.Channel) error {
@@ -51,12 +65,10 @@ func createDLX(ch *amqp.Channel) error {
 	if err != nil {
 		return err
 	}
-	err = ch.ExchangeDeclare(DLX, "fanout", true, false, false, false, nil)
-	if err != nil {
+	if err := ch.ExchangeDeclare(DLX, "fanout", true, false, false, false, nil); err != nil {
 		return err
 	}
-	err = ch.QueueBind(q.Name, "", DLX, false, nil)
-	if err != nil {
+	if err := ch.QueueBind(q.Name, "", DLX, false, nil); err != nil {
 		return err
 	}
 	_, err = ch.QueueDeclare(DLQ, true, false, false, false, nil)
@@ -64,7 +76,7 @@ func createDLX(ch *amqp.Channel) error {
 }
 
 func HandleRetry(ctx context.Context, ch *amqp.Channel, d *amqp.Delivery) error {
-	logrus.Info("handleretry_max-retry-count", maxRetryCount)
+	maxRetryCount := getMaxRetryCount()
 	if d.Headers == nil {
 		d.Headers = amqp.Table{}
 	}
@@ -76,7 +88,7 @@ func HandleRetry(ctx context.Context, ch *amqp.Channel, d *amqp.Delivery) error 
 	d.Headers[amqpRetryHeaderKey] = retryCount
 
 	if retryCount >= maxRetryCount {
-		logrus.Infof("moving message %s to dlq", d.MessageId)
+		logrus.WithField("message_id", d.MessageId).Info("moving message to dlq")
 		return ch.PublishWithContext(ctx, "", DLQ, false, false, amqp.Publishing{
 			Headers:      d.Headers,
 			ContentType:  "application/json",
@@ -84,7 +96,10 @@ func HandleRetry(ctx context.Context, ch *amqp.Channel, d *amqp.Delivery) error 
 			DeliveryMode: amqp.Persistent,
 		})
 	}
-	logrus.Infof("retring message %s, count=%d", d.MessageId, retryCount)
+	logrus.WithFields(logrus.Fields{
+		"message_id":  d.MessageId,
+		"retry_count": retryCount,
+	}).Info("retrying message")
 	time.Sleep(time.Second * time.Duration(retryCount))
 	return ch.PublishWithContext(ctx, d.Exchange, d.RoutingKey, false, false, amqp.Publishing{
 		Headers:      d.Headers,
@@ -101,7 +116,8 @@ func (r RabbitMQHeaderCarrier) Get(key string) string {
 	if !ok {
 		return ""
 	}
-	return value.(string)
+	s, _ := value.(string)
+	return s
 }
 
 func (r RabbitMQHeaderCarrier) Set(key string, value string) {
@@ -109,11 +125,9 @@ func (r RabbitMQHeaderCarrier) Set(key string, value string) {
 }
 
 func (r RabbitMQHeaderCarrier) Keys() []string {
-	keys := make([]string, len(r))
-	i := 0
+	keys := make([]string, 0, len(r))
 	for key := range r {
-		keys[i] = key
-		i++
+		keys = append(keys, key)
 	}
 	return keys
 }

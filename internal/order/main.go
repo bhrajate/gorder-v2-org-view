@@ -2,20 +2,35 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/Nicknamezz00/gorder-v2/common/broker"
+	grpcClient "github.com/Nicknamezz00/gorder-v2/common/client"
 	_ "github.com/Nicknamezz00/gorder-v2/common/config"
 	"github.com/Nicknamezz00/gorder-v2/common/discovery"
 	"github.com/Nicknamezz00/gorder-v2/common/genproto/orderpb"
 	"github.com/Nicknamezz00/gorder-v2/common/logging"
+	"github.com/Nicknamezz00/gorder-v2/common/metrics"
 	"github.com/Nicknamezz00/gorder-v2/common/server"
 	"github.com/Nicknamezz00/gorder-v2/common/tracing"
-	"github.com/Nicknamezz00/gorder-v2/order/infrastructure/consumer"
+	"github.com/Nicknamezz00/gorder-v2/order/app"
+	"github.com/Nicknamezz00/gorder-v2/order/app/command"
+	"github.com/Nicknamezz00/gorder-v2/order/app/query"
+	"github.com/Nicknamezz00/gorder-v2/order/infrastructure/grpcclient"
+	"github.com/Nicknamezz00/gorder-v2/order/infrastructure/messaging"
+	"github.com/Nicknamezz00/gorder-v2/order/infrastructure/persistence"
 	"github.com/Nicknamezz00/gorder-v2/order/ports"
-	"github.com/Nicknamezz00/gorder-v2/order/service"
 	"github.com/gin-gonic/gin"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/viper"
+	"go.mongodb.org/mongo-driver/mongo"
+	mongoopts "go.mongodb.org/mongo-driver/mongo/options"
+	"go.mongodb.org/mongo-driver/mongo/readpref"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 )
 
@@ -24,54 +39,199 @@ func init() {
 }
 
 func main() {
+	if err := run(); err != nil {
+		logrus.WithError(err).Fatal("order service exited with error")
+	}
+}
+
+// run is the real entry point. Splitting it out from main() lets us return
+// errors explicitly and keeps deferred cleanup effective (logrus.Fatal
+// bypasses deferred calls).
+func run() error {
 	serviceName := viper.GetString("order.service-name")
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	// Root context tied to OS signals: cancelling it causes every server
+	// below to shut down gracefully.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
-	shutdown, err := tracing.InitJaegerProvider(viper.GetString("jaeger.url"), serviceName)
+	shutdownTracing, err := tracing.InitJaegerProvider(viper.GetString("jaeger.url"), serviceName)
 	if err != nil {
-		logrus.Fatal(err)
-	}
-	defer shutdown(ctx)
-
-	application, cleanup := service.NewApplication(ctx)
-	defer cleanup()
-
-	deregisterFunc, err := discovery.RegisterToConsul(ctx, serviceName)
-	if err != nil {
-		logrus.Fatal(err)
+		return fmt.Errorf("init tracing: %w", err)
 	}
 	defer func() {
-		_ = deregisterFunc()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := shutdownTracing(shutdownCtx); err != nil {
+			logrus.WithError(err).Warn("tracing shutdown failed")
+		}
 	}()
 
-	ch, closeCh := broker.Connect(
+	deps, err := buildDependencies(ctx, serviceName)
+	if err != nil {
+		return fmt.Errorf("build dependencies: %w", err)
+	}
+	defer deps.Close()
+
+	// errgroup makes "first failure aborts the others" trivially composable.
+	g, gctx := errgroup.WithContext(ctx)
+
+	g.Go(func() error {
+		return server.RunGRPCServerWithContext(gctx, serviceName, func(s *grpc.Server) {
+			orderpb.RegisterOrderServiceServer(s, ports.NewGRPCServer(deps.App))
+		})
+	})
+
+	g.Go(func() error {
+		return server.RunHTTPServerWithContext(gctx, serviceName, 20*time.Second, func(r *gin.Engine) {
+			r.StaticFile("/success", "../../public/success.html")
+			successURL := viper.GetString("order.success-url-template")
+			ports.RegisterHandlersWithOptions(r, ports.NewHTTPServer(deps.App, successURL), ports.GinServerOptions{
+				BaseURL: "/api",
+			})
+		})
+	})
+
+	g.Go(func() error {
+		return deps.Consumer.Run(gctx)
+	})
+
+	logrus.WithField("service", serviceName).Info("order service started")
+
+	if err := g.Wait(); err != nil && !errors.Is(err, context.Canceled) {
+		return err
+	}
+	logrus.Info("order service stopped gracefully")
+	return nil
+}
+
+// dependencies bundles the long-lived resources the order service owns.
+// Close is called in reverse-construction order.
+type dependencies struct {
+	App         app.Application
+	Consumer    *messaging.OrderPaidConsumer
+	cleanupFns  []func()
+}
+
+func (d *dependencies) Close() {
+	// Iterate in reverse so cleanup mirrors construction.
+	for i := len(d.cleanupFns) - 1; i >= 0; i-- {
+		d.cleanupFns[i]()
+	}
+}
+
+func buildDependencies(ctx context.Context, serviceName string) (*dependencies, error) {
+	deps := &dependencies{}
+
+	// --- Consul registration -------------------------------------------------
+	deregister, err := discovery.RegisterToConsul(ctx, serviceName)
+	if err != nil {
+		return nil, fmt.Errorf("register consul: %w", err)
+	}
+	deps.cleanupFns = append(deps.cleanupFns, func() {
+		if err := deregister(); err != nil {
+			logrus.WithError(err).Warn("consul deregister failed")
+		}
+	})
+
+	// --- Stock gRPC client ---------------------------------------------------
+	stockRPC, closeStock, err := grpcClient.NewStockGRPCClient(ctx)
+	if err != nil {
+		deps.Close()
+		return nil, fmt.Errorf("stock grpc client: %w", err)
+	}
+	deps.cleanupFns = append(deps.cleanupFns, func() {
+		if err := closeStock(); err != nil {
+			logrus.WithError(err).Warn("stock grpc close failed")
+		}
+	})
+	stockAdapter := grpcclient.NewStockClient(stockRPC)
+
+	// --- RabbitMQ ------------------------------------------------------------
+	amqpCh, closeAMQP, err := broker.Connect(
 		viper.GetString("rabbitmq.user"),
 		viper.GetString("rabbitmq.password"),
 		viper.GetString("rabbitmq.host"),
 		viper.GetString("rabbitmq.port"),
 	)
-	defer func() {
-		_ = ch.Close()
-		_ = closeCh()
-	}()
-	go consumer.NewConsumer(application).Listen(ch)
-
-	go server.RunGRPCServer(serviceName, func(server *grpc.Server) {
-		svc := ports.NewGRPCServer(application)
-		orderpb.RegisterOrderServiceServer(server, svc)
+	if err != nil {
+		deps.Close()
+		return nil, fmt.Errorf("rabbitmq connect: %w", err)
+	}
+	deps.cleanupFns = append(deps.cleanupFns, func() {
+		_ = amqpCh.Close()
+		if err := closeAMQP(); err != nil {
+			logrus.WithError(err).Warn("rabbitmq close failed")
+		}
 	})
 
-	server.RunHTTPServer(serviceName, func(router *gin.Engine) {
-		router.StaticFile("/success", "../../public/success.html")
-		ports.RegisterHandlersWithOptions(router, HTTPServer{
-			app: application,
-		}, ports.GinServerOptions{
-			BaseURL:      "/api",
-			Middlewares:  nil,
-			ErrorHandler: nil,
-		})
+	publisher, err := messaging.NewRabbitMQPublisher(amqpCh)
+	if err != nil {
+		deps.Close()
+		return nil, fmt.Errorf("rabbitmq publisher: %w", err)
+	}
+
+	// --- MongoDB -------------------------------------------------------------
+	mongoClient, err := newMongoClient(ctx)
+	if err != nil {
+		deps.Close()
+		return nil, fmt.Errorf("mongo connect: %w", err)
+	}
+	deps.cleanupFns = append(deps.cleanupFns, func() {
+		disconnectCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := mongoClient.Disconnect(disconnectCtx); err != nil {
+			logrus.WithError(err).Warn("mongo disconnect failed")
+		}
 	})
 
+	orderRepo := persistence.NewMongoOrderRepository(mongoClient, persistence.MongoConfig{
+		Database:   viper.GetString("mongo.db-name"),
+		Collection: viper.GetString("mongo.coll-name"),
+	})
+
+	// --- Application wiring --------------------------------------------------
+	logger := logrus.NewEntry(logrus.StandardLogger())
+	metricsClient := metrics.TodoMetrics{}
+
+	deps.App = app.Application{
+		Commands: app.Commands{
+			CreateOrder: command.NewCreateOrderHandler(orderRepo, stockAdapter, publisher, logger, metricsClient),
+			UpdateOrder: command.NewUpdateOrderHandler(orderRepo, logger, metricsClient),
+		},
+		Queries: app.Queries{
+			GetCustomerOrder: query.NewGetCustomerOrderHandler(orderRepo, logger, metricsClient),
+		},
+	}
+
+	consumer, err := messaging.NewOrderPaidConsumer(deps.App, amqpCh, messaging.ConsumerConfig{
+		HandleTimeout: 30 * time.Second,
+	})
+	if err != nil {
+		deps.Close()
+		return nil, fmt.Errorf("order.paid consumer: %w", err)
+	}
+	deps.Consumer = consumer
+
+	return deps, nil
+}
+
+func newMongoClient(parent context.Context) (*mongo.Client, error) {
+	uri := fmt.Sprintf(
+		"mongodb://%s:%s@%s:%s",
+		viper.GetString("mongo.user"),
+		viper.GetString("mongo.password"),
+		viper.GetString("mongo.host"),
+		viper.GetString("mongo.port"),
+	)
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	c, err := mongo.Connect(ctx, mongoopts.Client().ApplyURI(uri))
+	if err != nil {
+		return nil, err
+	}
+	if err := c.Ping(ctx, readpref.Primary()); err != nil {
+		return nil, err
+	}
+	return c, nil
 }

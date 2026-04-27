@@ -3,28 +3,30 @@ package order
 import (
 	"fmt"
 
-	"github.com/Nicknamezz00/gorder-v2/order/entity"
 	"github.com/pkg/errors"
-	"github.com/stripe/stripe-go/v80"
 )
 
+// Order is the aggregate root for the order bounded context.
+// It intentionally has no dependency on any infrastructure concern
+// (no Mongo, no AMQP, no Stripe). Persistence adapters map between
+// Order and their storage-specific models.
 type Order struct {
 	ID          string
 	CustomerID  string
-	Status      string
+	Status      Status
 	PaymentLink string
-	Items       []*entity.Item
+	Items       []*Item
 }
 
-func NewOrder(id, customerID, status, paymentLink string, items []*entity.Item) (*Order, error) {
+func NewOrder(id, customerID string, status Status, paymentLink string, items []*Item) (*Order, error) {
 	if id == "" {
 		return nil, errors.New("empty id")
 	}
 	if customerID == "" {
 		return nil, errors.New("empty customerID")
 	}
-	if status == "" {
-		return nil, errors.New("empty status")
+	if !status.Valid() {
+		return nil, fmt.Errorf("invalid status %q", status)
 	}
 	if items == nil {
 		return nil, errors.New("empty items")
@@ -38,22 +40,25 @@ func NewOrder(id, customerID, status, paymentLink string, items []*entity.Item) 
 	}, nil
 }
 
-func NewPendingOrder(customerId string, items []*entity.Item) (*Order, error) {
-	if customerId == "" {
+func NewPendingOrder(customerID string, items []*Item) (*Order, error) {
+	if customerID == "" {
 		return nil, errors.New("empty customerID")
 	}
 	if items == nil {
 		return nil, errors.New("empty items")
 	}
 	return &Order{
-		CustomerID: customerId,
-		Status:     "pending",
+		CustomerID: customerID,
+		Status:     StatusPending,
 		Items:      items,
 	}, nil
 }
 
+// IsPaid reports whether the order has been marked as paid.
+// Returns an error with context when the order is in any other state, which
+// is convenient for callers that want to fail fast on a not-yet-paid order.
 func (o *Order) IsPaid() error {
-	if o.Status == string(stripe.CheckoutSessionPaymentStatusPaid) {
+	if o.Status == StatusPaid {
 		return nil
 	}
 	return fmt.Errorf("order status not paid, order id = %s, status = %s", o.ID, o.Status)

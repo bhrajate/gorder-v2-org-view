@@ -2,25 +2,20 @@ package command
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 
-	"github.com/Nicknamezz00/gorder-v2/common/broker"
 	"github.com/Nicknamezz00/gorder-v2/common/decorator"
-	"github.com/Nicknamezz00/gorder-v2/order/app/query"
-	"github.com/Nicknamezz00/gorder-v2/order/convertor"
+	"github.com/Nicknamezz00/gorder-v2/order/app/ports"
 	domain "github.com/Nicknamezz00/gorder-v2/order/domain/order"
-	"github.com/Nicknamezz00/gorder-v2/order/entity"
 	"github.com/pkg/errors"
-	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/sirupsen/logrus"
-	"go.opentelemetry.io/otel"
-	"google.golang.org/grpc/status"
 )
 
+// CreateOrder is a write-side use case that accepts a customer id and a list
+// of requested items, validates stock, persists a pending order and publishes
+// an OrderCreated event.
 type CreateOrder struct {
 	CustomerID string
-	Items      []*entity.ItemWithQuantity
+	Items      []*domain.ItemSpec
 }
 
 type CreateOrderResult struct {
@@ -31,31 +26,31 @@ type CreateOrderHandler decorator.CommandHandler[CreateOrder, *CreateOrderResult
 
 type createOrderHandler struct {
 	orderRepo domain.Repository
-	stockGRPC query.StockService
-	channel   *amqp.Channel
+	stock     ports.StockService
+	events    ports.EventPublisher
 }
 
 func NewCreateOrderHandler(
 	orderRepo domain.Repository,
-	stockGRPC query.StockService,
-	channel *amqp.Channel,
+	stock ports.StockService,
+	events ports.EventPublisher,
 	logger *logrus.Entry,
 	metricClient decorator.MetricsClient,
 ) CreateOrderHandler {
 	if orderRepo == nil {
 		panic("nil orderRepo")
 	}
-	if stockGRPC == nil {
-		panic("nil stockGRPC")
+	if stock == nil {
+		panic("nil stock service")
 	}
-	if channel == nil {
-		panic("nil channel ")
+	if events == nil {
+		panic("nil event publisher")
 	}
 	return decorator.ApplyCommandDecorators[CreateOrder, *CreateOrderResult](
 		createOrderHandler{
 			orderRepo: orderRepo,
-			stockGRPC: stockGRPC,
-			channel:   channel,
+			stock:     stock,
+			events:    events,
 		},
 		logger,
 		metricClient,
@@ -63,15 +58,6 @@ func NewCreateOrderHandler(
 }
 
 func (c createOrderHandler) Handle(ctx context.Context, cmd CreateOrder) (*CreateOrderResult, error) {
-	q, err := c.channel.QueueDeclare(broker.EventOrderCreated, true, false, false, false, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	t := otel.Tracer("rabbitmq")
-	ctx, span := t.Start(ctx, fmt.Sprintf("rabbitmq.%s.publish", q.Name))
-	defer span.End()
-
 	validItems, err := c.validate(ctx, cmd.Items)
 	if err != nil {
 		return nil, err
@@ -80,49 +66,38 @@ func (c createOrderHandler) Handle(ctx context.Context, cmd CreateOrder) (*Creat
 	if err != nil {
 		return nil, err
 	}
-	o, err := c.orderRepo.Create(ctx, pendingOrder)
+	created, err := c.orderRepo.Create(ctx, pendingOrder)
 	if err != nil {
 		return nil, err
 	}
 
-	marshalledOrder, err := json.Marshal(o)
-	if err != nil {
-		return nil, err
-	}
-	header := broker.InjectRabbitMQHeaders(ctx)
-	err = c.channel.PublishWithContext(ctx, "", q.Name, false, false, amqp.Publishing{
-		ContentType:  "application/json",
-		DeliveryMode: amqp.Persistent,
-		Body:         marshalledOrder,
-		Headers:      header,
-	})
-	if err != nil {
-		return nil, errors.Wrapf(err, "publish event error q.Name=%s", q.Name)
+	if err := c.events.PublishOrderCreated(ctx, created); err != nil {
+		return nil, errors.Wrap(err, "publish order.created")
 	}
 
-	return &CreateOrderResult{OrderID: o.ID}, nil
+	return &CreateOrderResult{OrderID: created.ID}, nil
 }
 
-func (c createOrderHandler) validate(ctx context.Context, items []*entity.ItemWithQuantity) ([]*entity.Item, error) {
+func (c createOrderHandler) validate(ctx context.Context, items []*domain.ItemSpec) ([]*domain.Item, error) {
 	if len(items) == 0 {
 		return nil, errors.New("must have at least one item")
 	}
-	items = packItems(items)
-	resp, err := c.stockGRPC.CheckIfItemsInStock(ctx, convertor.NewItemWithQuantityConvertor().EntitiesToProtos(items))
+	merged := packItems(items)
+	priced, err := c.stock.CheckIfItemsInStock(ctx, merged)
 	if err != nil {
-		return nil, status.Convert(err).Err()
+		return nil, err
 	}
-	return convertor.NewItemConvertor().ProtosToEntities(resp.Items), nil
+	return priced, nil
 }
 
-func packItems(items []*entity.ItemWithQuantity) []*entity.ItemWithQuantity {
+func packItems(items []*domain.ItemSpec) []*domain.ItemSpec {
 	merged := make(map[string]int32)
 	for _, item := range items {
 		merged[item.ID] += item.Quantity
 	}
-	var res []*entity.ItemWithQuantity
+	res := make([]*domain.ItemSpec, 0, len(merged))
 	for id, quantity := range merged {
-		res = append(res, &entity.ItemWithQuantity{
+		res = append(res, &domain.ItemSpec{
 			ID:       id,
 			Quantity: quantity,
 		})

@@ -7,16 +7,17 @@ import (
 	"github.com/Nicknamezz00/gorder-v2/order/app"
 	"github.com/Nicknamezz00/gorder-v2/order/app/command"
 	"github.com/Nicknamezz00/gorder-v2/order/app/query"
-	"github.com/Nicknamezz00/gorder-v2/order/convertor"
 	domain "github.com/Nicknamezz00/gorder-v2/order/domain/order"
-	"github.com/golang/protobuf/ptypes/empty"
-	"github.com/sirupsen/logrus"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
+// GRPCServer is the inbound gRPC adapter for the order service. It maps
+// proto messages to application commands/queries and translates errors to
+// gRPC status codes — no business logic lives here.
 type GRPCServer struct {
+	orderpb.UnimplementedOrderServiceServer
 	app app.Application
 }
 
@@ -24,45 +25,93 @@ func NewGRPCServer(app app.Application) *GRPCServer {
 	return &GRPCServer{app: app}
 }
 
-func (G GRPCServer) CreateOrder(ctx context.Context, request *orderpb.CreateOrderRequest) (*emptypb.Empty, error) {
-	_, err := G.app.Commands.CreateOrder.Handle(ctx, command.CreateOrder{
-		CustomerID: request.CustomerID,
-		Items:      convertor.NewItemWithQuantityConvertor().ProtosToEntities(request.Items),
+func (g *GRPCServer) CreateOrder(ctx context.Context, req *orderpb.CreateOrderRequest) (*emptypb.Empty, error) {
+	_, err := g.app.Commands.CreateOrder.Handle(ctx, command.CreateOrder{
+		CustomerID: req.CustomerID,
+		Items:      protoSpecsToDomain(req.Items),
 	})
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	return &empty.Empty{}, nil
+	return &emptypb.Empty{}, nil
 }
 
-func (G GRPCServer) GetOrder(ctx context.Context, request *orderpb.GetOrderRequest) (*orderpb.Order, error) {
-	o, err := G.app.Queries.GetCustomerOrder.Handle(ctx, query.GetCustomerOrder{
-		CustomerID: request.CustomerID,
-		OrderID:    request.OrderID,
+func (g *GRPCServer) GetOrder(ctx context.Context, req *orderpb.GetOrderRequest) (*orderpb.Order, error) {
+	o, err := g.app.Queries.GetCustomerOrder.Handle(ctx, query.GetCustomerOrder{
+		CustomerID: req.CustomerID,
+		OrderID:    req.OrderID,
 	})
 	if err != nil {
-		return nil, status.Error(codes.NotFound, err.Error())
+		if _, ok := err.(domain.NotFoundError); ok {
+			return nil, status.Error(codes.NotFound, err.Error())
+		}
+		return nil, status.Error(codes.Internal, err.Error())
 	}
-	return convertor.NewOrderConvertor().EntityToProto(o), nil
+	return orderToProto(o), nil
 }
 
-func (G GRPCServer) UpdateOrder(ctx context.Context, request *orderpb.Order) (_ *emptypb.Empty, err error) {
-	logrus.Infof("order_grpc||request_in||request=%+v", request)
+func (g *GRPCServer) UpdateOrder(ctx context.Context, req *orderpb.Order) (*emptypb.Empty, error) {
 	order, err := domain.NewOrder(
-		request.ID,
-		request.CustomerID,
-		request.Status,
-		request.PaymentLink,
-		convertor.NewItemConvertor().ProtosToEntities(request.Items))
+		req.ID,
+		req.CustomerID,
+		domain.Status(req.Status),
+		req.PaymentLink,
+		protoItemsToDomain(req.Items),
+	)
 	if err != nil {
-		err = status.Error(codes.Internal, err.Error())
-		return nil, err
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	_, err = G.app.Commands.UpdateOrder.Handle(ctx, command.UpdateOrder{
+	_, err = g.app.Commands.UpdateOrder.Handle(ctx, command.UpdateOrder{
 		Order: order,
-		UpdateFn: func(ctx context.Context, order *domain.Order) (*domain.Order, error) {
-			return order, nil
+		UpdateFn: func(_ context.Context, o *domain.Order) (*domain.Order, error) {
+			return o, nil
 		},
 	})
-	return nil, err
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return &emptypb.Empty{}, nil
+}
+
+func protoSpecsToDomain(items []*orderpb.ItemWithQuantity) []*domain.ItemSpec {
+	out := make([]*domain.ItemSpec, 0, len(items))
+	for _, it := range items {
+		out = append(out, &domain.ItemSpec{
+			ID:       it.ID,
+			Quantity: it.Quantity,
+		})
+	}
+	return out
+}
+
+func protoItemsToDomain(items []*orderpb.Item) []*domain.Item {
+	out := make([]*domain.Item, 0, len(items))
+	for _, it := range items {
+		out = append(out, &domain.Item{
+			ID:       it.ID,
+			Name:     it.Name,
+			Quantity: it.Quantity,
+			PriceID:  it.PriceID,
+		})
+	}
+	return out
+}
+
+func orderToProto(o *domain.Order) *orderpb.Order {
+	items := make([]*orderpb.Item, 0, len(o.Items))
+	for _, it := range o.Items {
+		items = append(items, &orderpb.Item{
+			ID:       it.ID,
+			Name:     it.Name,
+			Quantity: it.Quantity,
+			PriceID:  it.PriceID,
+		})
+	}
+	return &orderpb.Order{
+		ID:          o.ID,
+		CustomerID:  o.CustomerID,
+		Status:      o.Status.String(),
+		Items:       items,
+		PaymentLink: o.PaymentLink,
+	}
 }

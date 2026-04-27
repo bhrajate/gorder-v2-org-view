@@ -34,12 +34,15 @@ func main() {
 	application, cleanup := service.NewApplication(ctx)
 	defer cleanup()
 
-	ch, closeCh := broker.Connect(
+	ch, closeCh, err := broker.Connect(
 		viper.GetString("rabbitmq.user"),
 		viper.GetString("rabbitmq.password"),
 		viper.GetString("rabbitmq.host"),
 		viper.GetString("rabbitmq.port"),
 	)
+	if err != nil {
+		logrus.Fatal(err)
+	}
 	defer func() {
 		_ = ch.Close()
 		_ = closeCh()

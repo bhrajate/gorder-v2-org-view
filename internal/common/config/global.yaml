@@ -12,6 +12,10 @@ order:
   server-to-run: http
   http-addr: 127.0.0.1:8282
   grpc-addr: 127.0.0.1:5002
+  # success-url-template is a printf-style template that receives
+  # (escaped-customer-id, escaped-order-id). Override via env in non-local
+  # environments, e.g. ORDER_SUCCESS-URL-TEMPLATE=https://gorder.example.com/success?customerID=%s&orderID=%s
+  success-url-template: "http://127.0.0.1:8282/success?customerID=%s&orderID=%s"
 
 stock:
   service-name: stock
