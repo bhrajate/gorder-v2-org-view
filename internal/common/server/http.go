@@ -7,12 +7,26 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/Nicknamezz00/gorder-v2/common/metrics"
 	"github.com/Nicknamezz00/gorder-v2/common/middleware"
 	"github.com/gin-gonic/gin"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/viper"
 	"go.opentelemetry.io/contrib/instrumentation/github.com/gin-gonic/gin/otelgin"
 )
+
+// HTTPOptions tunes the ergonomics of RunHTTPServerWithContext without
+// bloating the call site. Zero-valued fields fall back to sensible
+// defaults so callers only specify what they care about.
+type HTTPOptions struct {
+	// ShutdownTimeout bounds how long Shutdown waits for in-flight
+	// requests before returning. Should be < k8s terminationGracePeriodSeconds.
+	ShutdownTimeout time.Duration
+	// Probes, if non-nil, installs /healthz and /readyz routes.
+	Probes *ProbeSet
+	// EnableMetrics mounts the /metrics Prometheus endpoint.
+	EnableMetrics bool
+}
 
 // RunHTTPServer is the legacy entry point kept for backwards compatibility
 // with services that have not yet migrated to graceful-shutdown aware mains.
@@ -36,35 +50,55 @@ func RunHTTPServerOnAddr(addr string, wrapper func(router *gin.Engine)) {
 }
 
 // RunHTTPServerWithContext starts an HTTP server that shuts down cleanly
-// when ctx is cancelled. It blocks until either the server returns from
-// ListenAndServe or the caller triggers shutdown via ctx, then returns the
-// appropriate error (nil for a graceful stop).
+// when ctx is cancelled. Returns nil on a clean stop.
 //
-// The shutdownTimeout caps how long the server waits for in-flight requests
-// to complete after ctx is cancelled. It should be less than the container
-// orchestrator's terminationGracePeriodSeconds so k8s has time to forward
-// the stop signal.
+// The shutdownTimeout is a legacy positional arg kept for existing
+// callers; new code should use RunHTTPServerWithOptions.
 func RunHTTPServerWithContext(
 	ctx context.Context,
 	serviceName string,
 	shutdownTimeout time.Duration,
 	wrapper func(router *gin.Engine),
 ) error {
+	return RunHTTPServerWithOptions(ctx, serviceName, HTTPOptions{
+		ShutdownTimeout: shutdownTimeout,
+	}, wrapper)
+}
+
+// RunHTTPServerWithOptions is the preferred entry point for new services.
+// It installs healthz/readyz/metrics based on opts, then delegates to the
+// caller-supplied wrapper to register domain routes.
+func RunHTTPServerWithOptions(
+	ctx context.Context,
+	serviceName string,
+	opts HTTPOptions,
+	wrapper func(router *gin.Engine),
+) error {
 	addr := viper.Sub(serviceName).GetString("http-addr")
 	if addr == "" {
 		return fmt.Errorf("http-addr not configured for service %q", serviceName)
 	}
-	return RunHTTPServerOnAddrWithContext(ctx, addr, shutdownTimeout, wrapper)
+	return runHTTPServerOnAddr(ctx, addr, opts, wrapper)
 }
 
-func RunHTTPServerOnAddrWithContext(
+func runHTTPServerOnAddr(
 	ctx context.Context,
 	addr string,
-	shutdownTimeout time.Duration,
+	opts HTTPOptions,
 	wrapper func(router *gin.Engine),
 ) error {
 	router := gin.New()
 	setMiddlewares(router)
+
+	// Health and metrics routes are intentionally registered BEFORE the
+	// domain wrapper: that way a slow/crash-looping app router cannot
+	// break probes or scraping (and k8s can rescue us via liveness).
+	if opts.Probes != nil {
+		opts.Probes.Install(router)
+	}
+	if opts.EnableMetrics {
+		router.GET("/metrics", gin.WrapH(metrics.Handler()))
+	}
 	wrapper(router)
 
 	srv := &http.Server{
@@ -88,6 +122,7 @@ func RunHTTPServerOnAddrWithContext(
 		return err
 	case <-ctx.Done():
 		logrus.WithField("addr", addr).Info("http server stopping")
+		shutdownTimeout := opts.ShutdownTimeout
 		if shutdownTimeout <= 0 {
 			shutdownTimeout = 20 * time.Second
 		}
@@ -98,6 +133,17 @@ func RunHTTPServerOnAddrWithContext(
 		}
 		return <-errCh
 	}
+}
+
+// RunHTTPServerOnAddrWithContext is preserved for any external caller
+// that was already using the explicit-addr variant.
+func RunHTTPServerOnAddrWithContext(
+	ctx context.Context,
+	addr string,
+	shutdownTimeout time.Duration,
+	wrapper func(router *gin.Engine),
+) error {
+	return runHTTPServerOnAddr(ctx, addr, HTTPOptions{ShutdownTimeout: shutdownTimeout}, wrapper)
 }
 
 func setMiddlewares(r *gin.Engine) {

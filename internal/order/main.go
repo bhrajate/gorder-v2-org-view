@@ -10,7 +10,7 @@ import (
 
 	"github.com/Nicknamezz00/gorder-v2/common/broker"
 	grpcClient "github.com/Nicknamezz00/gorder-v2/common/client"
-	_ "github.com/Nicknamezz00/gorder-v2/common/config"
+	"github.com/Nicknamezz00/gorder-v2/common/config"
 	"github.com/Nicknamezz00/gorder-v2/common/discovery"
 	"github.com/Nicknamezz00/gorder-v2/common/genproto/orderpb"
 	"github.com/Nicknamezz00/gorder-v2/common/logging"
@@ -48,6 +48,23 @@ func main() {
 // errors explicitly and keeps deferred cleanup effective (logrus.Fatal
 // bypasses deferred calls).
 func run() error {
+	// Validate config early so downstream construction (mongo uri,
+	// consul addr, rabbit connection) can assume non-empty inputs.
+	required := append(config.CommonRequirements(),
+		config.Requirement{Key: "order.service-name"},
+		config.Requirement{Key: "order.http-addr"},
+		config.Requirement{Key: "order.grpc-addr"},
+		config.Requirement{Key: "order.success-url-template", Hint: "e.g. http://host/success?customerID=%s&orderID=%s"},
+		config.Requirement{Key: "mongo.user"},
+		config.Requirement{Key: "mongo.password", Hint: "MONGO_PASSWORD (Secret in prod)"},
+		config.Requirement{Key: "mongo.host"},
+		config.Requirement{Key: "mongo.port"},
+		config.Requirement{Key: "mongo.db-name"},
+		config.Requirement{Key: "mongo.coll-name"},
+	)
+	if err := config.Validate(required); err != nil {
+		return err
+	}
 	serviceName := viper.GetString("order.service-name")
 
 	// Root context tied to OS signals: cancelling it causes every server
@@ -67,6 +84,8 @@ func run() error {
 		}
 	}()
 
+	metrics.Setup()
+
 	deps, err := buildDependencies(ctx, serviceName)
 	if err != nil {
 		return fmt.Errorf("build dependencies: %w", err)
@@ -83,7 +102,11 @@ func run() error {
 	})
 
 	g.Go(func() error {
-		return server.RunHTTPServerWithContext(gctx, serviceName, 20*time.Second, func(r *gin.Engine) {
+		return server.RunHTTPServerWithOptions(gctx, serviceName, server.HTTPOptions{
+			ShutdownTimeout: 20 * time.Second,
+			Probes:          deps.Probes,
+			EnableMetrics:   true,
+		}, func(r *gin.Engine) {
 			r.StaticFile("/success", "../../public/success.html")
 			successURL := viper.GetString("order.success-url-template")
 			ports.RegisterHandlersWithOptions(r, ports.NewHTTPServer(deps.App, successURL), ports.GinServerOptions{
@@ -94,6 +117,9 @@ func run() error {
 
 	g.Go(func() error {
 		return deps.Consumer.Run(gctx)
+	})
+	g.Go(func() error {
+		return deps.Relay.Run(gctx)
 	})
 
 	logrus.WithField("service", serviceName).Info("order service started")
@@ -108,9 +134,11 @@ func run() error {
 // dependencies bundles the long-lived resources the order service owns.
 // Close is called in reverse-construction order.
 type dependencies struct {
-	App         app.Application
-	Consumer    *messaging.OrderPaidConsumer
-	cleanupFns  []func()
+	App        app.Application
+	Consumer   *messaging.OrderPaidConsumer
+	Relay      *messaging.OutboxRelay
+	Probes     *server.ProbeSet
+	cleanupFns []func()
 }
 
 func (d *dependencies) Close() {
@@ -121,7 +149,7 @@ func (d *dependencies) Close() {
 }
 
 func buildDependencies(ctx context.Context, serviceName string) (*dependencies, error) {
-	deps := &dependencies{}
+	deps := &dependencies{Probes: server.NewProbeSet()}
 
 	// --- Consul registration -------------------------------------------------
 	deregister, err := discovery.RegisterToConsul(ctx, serviceName)
@@ -164,6 +192,15 @@ func buildDependencies(ctx context.Context, serviceName string) (*dependencies, 
 			logrus.WithError(err).Warn("rabbitmq close failed")
 		}
 	})
+	// Readiness: RabbitMQ channel should be alive. We treat a closed
+	// NotifyClose channel as unhealthy — best-effort; a full probe would
+	// need a round-trip to the broker.
+	deps.Probes.Register("rabbitmq", func(_ context.Context) error {
+		if amqpCh.IsClosed() {
+			return fmt.Errorf("rabbitmq channel closed")
+		}
+		return nil
+	})
 
 	publisher, err := messaging.NewRabbitMQPublisher(amqpCh)
 	if err != nil {
@@ -184,19 +221,31 @@ func buildDependencies(ctx context.Context, serviceName string) (*dependencies, 
 			logrus.WithError(err).Warn("mongo disconnect failed")
 		}
 	})
+	deps.Probes.Register("mongo", func(ctx context.Context) error {
+		pingCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		return mongoClient.Ping(pingCtx, nil)
+	})
 
 	orderRepo := persistence.NewMongoOrderRepository(mongoClient, persistence.MongoConfig{
 		Database:   viper.GetString("mongo.db-name"),
 		Collection: viper.GetString("mongo.coll-name"),
 	})
+	// EnsureOutboxIndexes is safe to call repeatedly — if it fails we
+	// do not refuse to start (indexes may already exist) but we do log
+	// so operators can notice a permission problem.
+	if err := orderRepo.EnsureOutboxIndexes(ctx); err != nil {
+		logrus.WithError(err).Warn("ensure outbox indexes failed; relay may still work but unique constraints will not")
+	}
+	_ = publisher // retained as a fallback API; outbox relay is the primary delivery path
 
 	// --- Application wiring --------------------------------------------------
 	logger := logrus.NewEntry(logrus.StandardLogger())
-	metricsClient := metrics.TodoMetrics{}
+	metricsClient := metrics.NewClient(serviceName)
 
 	deps.App = app.Application{
 		Commands: app.Commands{
-			CreateOrder: command.NewCreateOrderHandler(orderRepo, stockAdapter, publisher, logger, metricsClient),
+			CreateOrder: command.NewCreateOrderHandler(orderRepo, stockAdapter, messaging.EncodeOrderCreated, logger, metricsClient),
 			UpdateOrder: command.NewUpdateOrderHandler(orderRepo, logger, metricsClient),
 		},
 		Queries: app.Queries{
@@ -206,12 +255,23 @@ func buildDependencies(ctx context.Context, serviceName string) (*dependencies, 
 
 	consumer, err := messaging.NewOrderPaidConsumer(deps.App, amqpCh, messaging.ConsumerConfig{
 		HandleTimeout: 30 * time.Second,
+		// In-memory dedupe is acceptable for a single-replica
+		// deployment; swap to a Redis / Mongo-backed store before
+		// running multiple order pods. Memory cost is bounded by
+		// DedupeRetention so ids don't leak forever.
+		Idempotency:     broker.NewInMemoryIdempotencyStore(),
+		DedupeRetention: 24 * time.Hour,
 	})
 	if err != nil {
 		deps.Close()
 		return nil, fmt.Errorf("order.paid consumer: %w", err)
 	}
 	deps.Consumer = consumer
+
+	// The relay is an internal goroutine owned by the composition
+	// root; surfacing it on the deps struct lets main start it in the
+	// errgroup alongside the consumers.
+	deps.Relay = messaging.NewOutboxRelay(orderRepo, amqpCh, messaging.OutboxRelayConfig{})
 
 	return deps, nil
 }

@@ -55,10 +55,14 @@ type itemModel struct {
 	PriceID  string `bson:"price_id"`
 }
 
+// Create persists a new order. Domain events produced by the
+// aggregate go to the outbox via a follow-up FlushEvents call, not
+// directly here — the application needs the generated id before it
+// can encode the wire payload, so the two-step shape is unavoidable
+// without leaking id generation out of Mongo.
 func (r *MongoOrderRepository) Create(ctx context.Context, order *domain.Order) (created *domain.Order, err error) {
 	defer r.logWithTag("create", err, order, created)
-	write := toModel(order)
-	res, err := r.collection().InsertOne(ctx, write)
+	res, err := r.collection().InsertOne(ctx, toModel(order))
 	if err != nil {
 		return nil, err
 	}
@@ -70,6 +74,32 @@ func (r *MongoOrderRepository) Create(ctx context.Context, order *domain.Order) 
 	out.ID = oid.Hex()
 	created = &out
 	return created, nil
+}
+
+// FlushEvents drains the aggregate's pending domain events into the
+// outbox collection. It implements command.EventFlusher.
+//
+// Note on atomicity: the ideal shape is a single transaction that
+// covers the order insert and the outbox insert. That requires Mongo
+// in replica-set mode — something our docker-compose doesn't set up.
+// We therefore accept a small window where the order is persisted
+// without its event row and compensate with an outbox-size alert and
+// (optionally) a nightly backfill job; in replica-set environments
+// the caller can wrap Create+FlushEvents in a session themselves.
+func (r *MongoOrderRepository) FlushEvents(ctx context.Context, order *domain.Order) error {
+	if order == nil {
+		return errNilOrder
+	}
+	events := order.PullEvents()
+	if len(events) == 0 {
+		return nil
+	}
+	for i := range events {
+		if events[i].AggregateID == "" {
+			events[i].AggregateID = order.ID
+		}
+	}
+	return r.appendOutbox(ctx, events)
 }
 
 func (r *MongoOrderRepository) Get(ctx context.Context, id, customerID string) (got *domain.Order, err error) {

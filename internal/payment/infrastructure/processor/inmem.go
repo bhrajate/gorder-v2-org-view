@@ -3,16 +3,18 @@ package processor
 import (
 	"context"
 
-	"github.com/Nicknamezz00/gorder-v2/common/genproto/orderpb"
+	appports "github.com/Nicknamezz00/gorder-v2/payment/app/ports"
+	"github.com/Nicknamezz00/gorder-v2/payment/domain/payment"
 )
 
-type InmemProcessor struct {
-}
+// InMemory is a no-op payment gateway useful for tests and local smoke runs
+// where an actual Stripe key is not available.
+type InMemory struct{}
 
-func NewInmemProcessor() *InmemProcessor {
-	return &InmemProcessor{}
-}
+func NewInMemory() *InMemory { return &InMemory{} }
 
-func (i InmemProcessor) CreatePaymentLink(ctx context.Context, order *orderpb.Order) (string, error) {
-	return "inmem-payment-link", nil
+var _ appports.PaymentGateway = (*InMemory)(nil)
+
+func (InMemory) CreatePaymentLink(_ context.Context, order *payment.Order) (string, error) {
+	return "inmem-payment-link:" + order.ID, nil
 }

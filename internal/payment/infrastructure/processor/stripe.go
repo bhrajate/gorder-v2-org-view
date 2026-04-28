@@ -5,33 +5,44 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/Nicknamezz00/gorder-v2/common/genproto/orderpb"
 	"github.com/Nicknamezz00/gorder-v2/common/tracing"
+	appports "github.com/Nicknamezz00/gorder-v2/payment/app/ports"
+	"github.com/Nicknamezz00/gorder-v2/payment/domain/payment"
 	"github.com/stripe/stripe-go/v79"
 	"github.com/stripe/stripe-go/v79/checkout/session"
 )
 
-type StripeProcessor struct {
-	apiKey string
+// StripeConfig carries the runtime parameters for the Stripe adapter.
+// The composition root (main) reads viper once and fills this struct;
+// the adapter itself never reaches into global config.
+type StripeConfig struct {
+	APIKey     string
+	SuccessURL string // printf template with two %s placeholders: (customer_id, order_id)
 }
 
-func NewStripeProcessor(apiKey string) *StripeProcessor {
-	if apiKey == "" {
-		panic("empty api key")
+type Stripe struct {
+	cfg StripeConfig
+}
+
+func NewStripe(cfg StripeConfig) *Stripe {
+	if cfg.APIKey == "" {
+		panic("empty stripe api key")
 	}
-	stripe.Key = apiKey
-	return &StripeProcessor{apiKey: apiKey}
+	if cfg.SuccessURL == "" {
+		panic("empty stripe success url template")
+	}
+	stripe.Key = cfg.APIKey
+	return &Stripe{cfg: cfg}
 }
 
-const (
-	successURL = "http://localhost:8282/success"
-)
+var _ appports.PaymentGateway = (*Stripe)(nil)
 
-func (s StripeProcessor) CreatePaymentLink(ctx context.Context, order *orderpb.Order) (string, error) {
-	_, span := tracing.Start(ctx, "stripe_processor.create_payment_link")
+func (s *Stripe) CreatePaymentLink(ctx context.Context, order *payment.Order) (string, error) {
+	ctx, span := tracing.Start(ctx, "stripe.create_payment_link")
 	defer span.End()
+	_ = ctx
 
-	var items []*stripe.CheckoutSessionLineItemParams
+	items := make([]*stripe.CheckoutSessionLineItemParams, 0, len(order.Items))
 	for _, item := range order.Items {
 		items = append(items, &stripe.CheckoutSessionLineItemParams{
 			Price:    stripe.String(item.PriceID),
@@ -39,7 +50,10 @@ func (s StripeProcessor) CreatePaymentLink(ctx context.Context, order *orderpb.O
 		})
 	}
 
-	marshalledItems, _ := json.Marshal(order.Items)
+	marshalledItems, err := json.Marshal(order.Items)
+	if err != nil {
+		return "", fmt.Errorf("marshal items: %w", err)
+	}
 	metadata := map[string]string{
 		"orderID":     order.ID,
 		"customerID":  order.CustomerID,
@@ -51,7 +65,7 @@ func (s StripeProcessor) CreatePaymentLink(ctx context.Context, order *orderpb.O
 		Metadata:   metadata,
 		LineItems:  items,
 		Mode:       stripe.String(string(stripe.CheckoutSessionModePayment)),
-		SuccessURL: stripe.String(fmt.Sprintf("%s?customerID=%s&orderID=%s", successURL, order.CustomerID, order.ID)),
+		SuccessURL: stripe.String(fmt.Sprintf(s.cfg.SuccessURL, order.CustomerID, order.ID)),
 	}
 	result, err := session.New(params)
 	if err != nil {

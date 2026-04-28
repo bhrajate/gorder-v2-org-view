@@ -1,0 +1,57 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kitchen
+  namespace: gorder
+  labels:
+    app.kubernetes.io/name: kitchen
+    app.kubernetes.io/part-of: gorder
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kitchen
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kitchen
+        app.kubernetes.io/part-of: gorder
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8285"
+        prometheus.io/path: "/metrics"
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: kitchen
+          image: gorder/kitchen:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: admin
+              containerPort: 8285
+          env:
+            - name: SERVICE_NAME
+              value: kitchen
+            - name: ENV
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          envFrom:
+            - configMapRef: { name: gorder-config }
+            - secretRef:    { name: gorder-secrets }
+          livenessProbe:
+            httpGet: { path: /healthz, port: admin }
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: { path: /readyz, port: admin }
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests: { cpu: "50m",  memory: "64Mi" }
+            limits:   { cpu: "500m", memory: "256Mi" }
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]

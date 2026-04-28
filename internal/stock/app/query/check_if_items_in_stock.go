@@ -3,162 +3,134 @@ package query
 import (
 	"context"
 	"strings"
-	"time"
 
 	"github.com/Nicknamezz00/gorder-v2/common/decorator"
-	"github.com/Nicknamezz00/gorder-v2/common/handler/redis"
-	domain "github.com/Nicknamezz00/gorder-v2/stock/domain/stock"
-	"github.com/Nicknamezz00/gorder-v2/stock/entity"
-	"github.com/Nicknamezz00/gorder-v2/stock/infrastructure/integration"
+	appports "github.com/Nicknamezz00/gorder-v2/stock/app/ports"
+	"github.com/Nicknamezz00/gorder-v2/stock/domain/stock"
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
 )
 
-const (
-	redisLockPrefix = "check_stock_"
-)
+const redisLockPrefix = "check_stock_"
 
 type CheckIfItemsInStock struct {
-	Items []*entity.ItemWithQuantity
+	Items []*stock.ItemSpec
 }
 
-type CheckIfItemsInStockHandler decorator.QueryHandler[CheckIfItemsInStock, []*entity.Item]
+type CheckIfItemsInStockHandler decorator.QueryHandler[CheckIfItemsInStock, []*stock.Item]
 
 type checkIfItemsInStockHandler struct {
-	stockRepo domain.Repository
-	stripeAPI *integration.StripeAPI
+	repo   stock.Repository
+	prices appports.PriceLookup
+	locker appports.Locker
 }
 
 func NewCheckIfItemsInStockHandler(
-	stockRepo domain.Repository,
-	stripeAPI *integration.StripeAPI,
+	repo stock.Repository,
+	prices appports.PriceLookup,
+	locker appports.Locker,
 	logger *logrus.Entry,
 	metricClient decorator.MetricsClient,
 ) CheckIfItemsInStockHandler {
-	if stockRepo == nil {
-		panic("nil stockRepo")
+	if repo == nil {
+		panic("nil stock repository")
 	}
-	if stripeAPI == nil {
-		panic("nil stripeAPI")
+	if prices == nil {
+		panic("nil price lookup")
 	}
-	return decorator.ApplyQueryDecorators[CheckIfItemsInStock, []*entity.Item](
-		checkIfItemsInStockHandler{
-			stockRepo: stockRepo,
-			stripeAPI: stripeAPI,
-		},
+	if locker == nil {
+		panic("nil locker")
+	}
+	return decorator.ApplyQueryDecorators[CheckIfItemsInStock, []*stock.Item](
+		checkIfItemsInStockHandler{repo: repo, prices: prices, locker: locker},
 		logger,
 		metricClient,
 	)
 }
 
-// Deprecated
-var stub = map[string]string{
-	"1": "price_1QBYvXRuyMJmUCSsEyQm2oP7",
-	"2": "price_1QBYl4RuyMJmUCSsWt2tgh6d",
-}
-
-func (h checkIfItemsInStockHandler) Handle(ctx context.Context, query CheckIfItemsInStock) ([]*entity.Item, error) {
-	if err := lock(ctx, getLockKey(query)); err != nil {
-		return nil, errors.Wrapf(err, "redis lock error: key=%s", getLockKey(query))
+func (h checkIfItemsInStockHandler) Handle(ctx context.Context, q CheckIfItemsInStock) ([]*stock.Item, error) {
+	lockKey := lockKeyFor(q)
+	if err := h.locker.Lock(ctx, lockKey); err != nil {
+		return nil, errors.Wrapf(err, "acquire lock: key=%s", lockKey)
 	}
 	defer func() {
-		if err := unlock(ctx, getLockKey(query)); err != nil {
-			logrus.Warnf("redis unlock fail, err=%v", err)
+		if err := h.locker.Unlock(ctx, lockKey); err != nil {
+			logrus.WithError(err).WithField("key", lockKey).Warn("release lock failed")
 		}
 	}()
 
-	var res []*entity.Item
-	for _, i := range query.Items {
-		priceID, err := h.stripeAPI.GetPriceByProductID(ctx, i.ID)
-		if err != nil || priceID == "" {
-			return nil, err
+	priced := make([]*stock.Item, 0, len(q.Items))
+	for _, i := range q.Items {
+		priceID, err := h.prices.GetPriceByProductID(ctx, i.ID)
+		if err != nil {
+			return nil, errors.Wrapf(err, "lookup price for %s", i.ID)
 		}
-		res = append(res, &entity.Item{
+		if priceID == "" {
+			return nil, errors.Errorf("empty price id for %s", i.ID)
+		}
+		priced = append(priced, &stock.Item{
 			ID:       i.ID,
 			Quantity: i.Quantity,
 			PriceID:  priceID,
 		})
 	}
-	if err := h.checkStock(ctx, query.Items); err != nil {
+	if err := h.reserve(ctx, q.Items); err != nil {
 		return nil, err
 	}
-	return res, nil
+	return priced, nil
 }
 
-func getLockKey(query CheckIfItemsInStock) string {
-	var ids []string
-	for _, i := range query.Items {
+// reserve checks that every requested quantity is available and, if so,
+// atomically deducts it via the repository's transactional UpdateStock.
+// Missing ids are treated as quantity=0 — the caller will see them in
+// ExceedStockError rather than NotFoundError since "unknown product" and
+// "out of stock" are equivalent as far as ordering is concerned.
+func (h checkIfItemsInStockHandler) reserve(ctx context.Context, requested []*stock.ItemSpec) error {
+	ids := make([]string, 0, len(requested))
+	for _, i := range requested {
 		ids = append(ids, i.ID)
 	}
-	return redisLockPrefix + strings.Join(ids, "_")
-}
-
-func unlock(ctx context.Context, key string) error {
-	return redis.Del(ctx, redis.LocalClient(), key)
-}
-
-func lock(ctx context.Context, key string) error {
-	return redis.SetNX(ctx, redis.LocalClient(), key, "1", 5*time.Minute)
-}
-
-func (h checkIfItemsInStockHandler) checkStock(ctx context.Context, query []*entity.ItemWithQuantity) error {
-	var ids []string
-	for _, i := range query {
-		ids = append(ids, i.ID)
-	}
-	records, err := h.stockRepo.GetStock(ctx, ids)
+	records, err := h.repo.GetStock(ctx, ids)
 	if err != nil {
 		return err
 	}
-	idQuantityMap := make(map[string]int32)
+	available := make(map[string]int32, len(records))
 	for _, r := range records {
-		idQuantityMap[r.ID] += r.Quantity
+		available[r.ID] += r.Quantity
 	}
-	var (
-		ok       = true
-		failedOn []struct {
-			ID   string
-			Want int32
-			Have int32
-		}
-	)
-	for _, item := range query {
-		if item.Quantity > idQuantityMap[item.ID] {
-			ok = false
-			failedOn = append(failedOn, struct {
-				ID   string
-				Want int32
-				Have int32
-			}{ID: item.ID, Want: item.Quantity, Have: idQuantityMap[item.ID]})
+	var shortfalls []stock.StockShortfall
+	for _, item := range requested {
+		if item.Quantity > available[item.ID] {
+			shortfalls = append(shortfalls, stock.StockShortfall{
+				ID:   item.ID,
+				Want: item.Quantity,
+				Have: available[item.ID],
+			})
 		}
 	}
-	if ok {
-		return h.stockRepo.UpdateStock(ctx, query, func(
-			ctx context.Context,
-			existing []*entity.ItemWithQuantity,
-			query []*entity.ItemWithQuantity,
-		) ([]*entity.ItemWithQuantity, error) {
-			var newItems []*entity.ItemWithQuantity
-			for _, e := range existing {
-				for _, q := range query {
-					if e.ID == q.ID {
-						newItems = append(newItems, &entity.ItemWithQuantity{
-							ID:       e.ID,
-							Quantity: e.Quantity - q.Quantity,
-						})
-					}
+	if len(shortfalls) > 0 {
+		return stock.ExceedStockError{FailedOn: shortfalls}
+	}
+	return h.repo.UpdateStock(ctx, requested, func(_ context.Context, existing []*stock.ItemSpec, req []*stock.ItemSpec) ([]*stock.ItemSpec, error) {
+		out := make([]*stock.ItemSpec, 0, len(existing))
+		for _, e := range existing {
+			for _, r := range req {
+				if e.ID == r.ID {
+					out = append(out, &stock.ItemSpec{
+						ID:       e.ID,
+						Quantity: e.Quantity - r.Quantity,
+					})
 				}
 			}
-			return newItems, nil
-		})
-	}
-	return domain.ExceedStockError{FailedOn: failedOn}
+		}
+		return out, nil
+	})
 }
 
-func getStubPriceID(id string) string {
-	priceID, ok := stub[id]
-	if !ok {
-		priceID = stub["1"]
+func lockKeyFor(q CheckIfItemsInStock) string {
+	ids := make([]string, 0, len(q.Items))
+	for _, i := range q.Items {
+		ids = append(ids, i.ID)
 	}
-	return priceID
+	return redisLockPrefix + strings.Join(ids, "_")
 }

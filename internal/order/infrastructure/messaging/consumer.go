@@ -20,11 +20,19 @@ import (
 type ConsumerConfig struct {
 	// HandleTimeout caps the time spent processing a single delivery.
 	HandleTimeout time.Duration
+	// Idempotency dedupes redeliveries by MessageId. Leave nil for
+	// tests that don't care about duplicates.
+	Idempotency broker.IdempotencyStore
+	// DedupeRetention bounds memory use of the idempotency store.
+	DedupeRetention time.Duration
 }
 
 func (c ConsumerConfig) withDefaults() ConsumerConfig {
 	if c.HandleTimeout <= 0 {
 		c.HandleTimeout = 30 * time.Second
+	}
+	if c.DedupeRetention <= 0 {
+		c.DedupeRetention = 24 * time.Hour
 	}
 	return c
 }
@@ -94,6 +102,15 @@ func (c *OrderPaidConsumer) handle(parent context.Context, msg amqp.Delivery) {
 	ctx, span := tracer.Start(ctx, fmt.Sprintf("rabbitmq.%s.consume", c.queue.Name))
 	defer span.End()
 
+	decision, _ := broker.ShouldProcess(ctx, c.cfg.Idempotency, msg, c.cfg.DedupeRetention)
+	if decision == broker.DecisionSkip {
+		span.AddEvent("duplicate.skipped")
+		if ackErr := msg.Ack(false); ackErr != nil {
+			logrus.WithError(ackErr).WithField("message_id", msg.MessageId).Warn("ack failed on duplicate")
+		}
+		return
+	}
+
 	var handleErr error
 	defer func() {
 		if handleErr != nil {
@@ -102,6 +119,7 @@ func (c *OrderPaidConsumer) handle(parent context.Context, msg amqp.Delivery) {
 			}
 			return
 		}
+		broker.MarkProcessed(ctx, c.cfg.Idempotency, msg, c.cfg.DedupeRetention)
 		if ackErr := msg.Ack(false); ackErr != nil {
 			logrus.WithError(ackErr).WithField("message_id", msg.MessageId).Warn("ack failed")
 		}
@@ -109,8 +127,11 @@ func (c *OrderPaidConsumer) handle(parent context.Context, msg amqp.Delivery) {
 
 	o := &domain.Order{}
 	if err := json.Unmarshal(msg.Body, o); err != nil {
-		handleErr = err
+		handleErr = broker.Fatal(fmt.Errorf("unmarshal order.paid: %w", err))
 		logrus.WithError(err).Error("unmarshal order.paid message")
+		if retryErr := broker.HandleRetry(ctx, c.ch, &msg, handleErr); retryErr != nil {
+			logrus.WithError(retryErr).WithField("message_id", msg.MessageId).Warn("DLQ publish failed")
+		}
 		return
 	}
 	// The wire format carries status as a string; normalise through the
@@ -129,7 +150,7 @@ func (c *OrderPaidConsumer) handle(parent context.Context, msg amqp.Delivery) {
 	if err != nil {
 		handleErr = err
 		logrus.WithError(err).WithField("order_id", o.ID).Error("update order failed")
-		if retryErr := broker.HandleRetry(ctx, c.ch, &msg); retryErr != nil {
+		if retryErr := broker.HandleRetry(ctx, c.ch, &msg, err); retryErr != nil {
 			logrus.WithError(retryErr).WithField("message_id", msg.MessageId).Warn("retry failed")
 		}
 		return

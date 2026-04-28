@@ -75,7 +75,15 @@ func createDLX(ch *amqp.Channel) error {
 	return err
 }
 
-func HandleRetry(ctx context.Context, ch *amqp.Channel, d *amqp.Delivery) error {
+// HandleRetry publishes d either back onto its originating exchange
+// (for a retry with exponential-ish backoff) or to the DLQ if:
+//   - the caller flagged the error as Fatal (business-level: retrying
+//     would never succeed), or
+//   - the per-message retry budget has been exhausted.
+//
+// handleErr may be nil for legacy callers; the behaviour then matches
+// the pre-Phase-4 code (always retry until budget exhausted).
+func HandleRetry(ctx context.Context, ch *amqp.Channel, d *amqp.Delivery, handleErr error) error {
 	maxRetryCount := getMaxRetryCount()
 	if d.Headers == nil {
 		d.Headers = amqp.Table{}
@@ -84,28 +92,57 @@ func HandleRetry(ctx context.Context, ch *amqp.Channel, d *amqp.Delivery) error 
 	if !ok {
 		retryCount = 0
 	}
+
+	// Fatal errors short-circuit to DLQ on the first occurrence so we
+	// don't waste the retry budget on something that cannot possibly
+	// succeed (e.g. malformed JSON, schema-incompatible event).
+	if IsFatal(handleErr) {
+		logrus.WithFields(logrus.Fields{
+			"message_id": d.MessageId,
+			"reason":     "fatal",
+			"error":      handleErr.Error(),
+		}).Warn("routing message to dlq")
+		return publishToDLQ(ctx, ch, d)
+	}
+
 	retryCount++
 	d.Headers[amqpRetryHeaderKey] = retryCount
 
 	if retryCount >= maxRetryCount {
-		logrus.WithField("message_id", d.MessageId).Info("moving message to dlq")
-		return ch.PublishWithContext(ctx, "", DLQ, false, false, amqp.Publishing{
-			Headers:      d.Headers,
-			ContentType:  "application/json",
-			Body:         d.Body,
-			DeliveryMode: amqp.Persistent,
-		})
+		logrus.WithFields(logrus.Fields{
+			"message_id":  d.MessageId,
+			"retry_count": retryCount,
+			"reason":      "budget_exhausted",
+		}).Warn("routing message to dlq")
+		return publishToDLQ(ctx, ch, d)
 	}
 	logrus.WithFields(logrus.Fields{
 		"message_id":  d.MessageId,
 		"retry_count": retryCount,
 	}).Info("retrying message")
-	time.Sleep(time.Second * time.Duration(retryCount))
+	// Backoff caps at 30s so a long-tail of transient failures doesn't
+	// stall the queue for minutes on end.
+	backoff := time.Second * time.Duration(retryCount)
+	if backoff > 30*time.Second {
+		backoff = 30 * time.Second
+	}
+	time.Sleep(backoff)
 	return ch.PublishWithContext(ctx, d.Exchange, d.RoutingKey, false, false, amqp.Publishing{
 		Headers:      d.Headers,
 		ContentType:  "application/json",
 		Body:         d.Body,
 		DeliveryMode: amqp.Persistent,
+		MessageId:    d.MessageId,
+	})
+}
+
+func publishToDLQ(ctx context.Context, ch *amqp.Channel, d *amqp.Delivery) error {
+	return ch.PublishWithContext(ctx, "", DLQ, false, false, amqp.Publishing{
+		Headers:      d.Headers,
+		ContentType:  "application/json",
+		Body:         d.Body,
+		DeliveryMode: amqp.Persistent,
+		MessageId:    d.MessageId,
 	})
 }
 

@@ -22,13 +22,34 @@ stock:
   server-to-run: grpc
   http-addr: 127.0.0.1:8283
   grpc-addr: 127.0.0.1:5003
+  # admin-addr hosts /healthz, /readyz and /metrics.
+  admin-addr: 127.0.0.1:8286
+
+kitchen:
+  service-name: kitchen
+  # cook-duration controls how long the sleep-based cooker blocks before
+  # marking an order ready. Useful to tune for tests vs demos.
+  cook-duration: "5s"
+  # admin-addr hosts /healthz, /readyz and /metrics for non-HTTP services.
+  admin-addr: 127.0.0.1:8285
 
 payment:
   service-name: payment
   server-to-run: http
   http-addr: 127.0.0.1:8284
   grpc-addr: 127.0.0.1:5004
+  # success-url-template is the Stripe redirect URL template with two %s
+  # placeholders — (customerID, orderID). Override in prod:
+  # PAYMENT_SUCCESS-URL-TEMPLATE=https://gorder.example.com/success?customerID=%s&orderID=%s
+  success-url-template: "http://127.0.0.1:8282/success?customerID=%s&orderID=%s"
 
+# NOTE on secrets: the values below are docker-compose defaults to keep
+# local dev frictionless. In staging/prod every password MUST be
+# overridden via env (and in k8s via a Secret — see deploy/k8s/base/secrets.yaml).
+# Env var names are derived by uppercasing and replacing "." and "-" with "_":
+#   rabbitmq.password -> RABBITMQ_PASSWORD
+#   mongo.password    -> MONGO_PASSWORD
+#   mysql.password    -> MYSQL_PASSWORD
 rabbitmq:
   user: guest
   password: guest

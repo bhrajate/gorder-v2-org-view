@@ -1,0 +1,20 @@
+# Keep build context small so image layers invalidate less often.
+.git
+.github
+.idea
+.vscode
+docs
+deploy/k8s
+**/_test.go
+**/testdata
+
+# Build artifacts / runtime data
+data
+public
+prometheus/data
+*.log
+
+# Local env
+.env
+.envrc
+.claude

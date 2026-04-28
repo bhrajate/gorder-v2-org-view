@@ -1,0 +1,48 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gorder-config
+  namespace: gorder
+data:
+  # global.yaml is baked into the image at /etc/gorder/global.yaml;
+  # overrides live as individual env vars via viper's AutomaticEnv.
+  # Anything that must differ per environment (addresses, URIs) goes
+  # here rather than in the image so we can patch in overlays/*.
+  JAEGER_URL: "http://jaeger:14268/api/traces"
+  CONSUL_ADDR: "consul:8500"
+
+  RABBITMQ_USER: "guest"
+  RABBITMQ_HOST: "rabbit-mq"
+  RABBITMQ_PORT: "5672"
+
+  MONGO_USER: "root"
+  MONGO_HOST: "order-mongo"
+  MONGO_PORT: "27017"
+  MONGO_DB-NAME: "order"
+  MONGO_COLL-NAME: "order"
+
+  MYSQL_USER: "root"
+  MYSQL_HOST: "mysql"
+  MYSQL_PORT: "3306"
+  MYSQL_DBNAME: "gorder_v2"
+
+  # Service names must match deployment selector labels; discovery is
+  # through consul in-cluster.
+  ORDER_SERVICE-NAME: "order"
+  ORDER_HTTP-ADDR: "0.0.0.0:8282"
+  ORDER_GRPC-ADDR: "0.0.0.0:5002"
+  ORDER_SUCCESS-URL-TEMPLATE: "http://order:8282/success?customerID=%s&orderID=%s"
+
+  PAYMENT_SERVICE-NAME: "payment"
+  PAYMENT_HTTP-ADDR: "0.0.0.0:8284"
+  PAYMENT_SERVER-TO-RUN: "http"
+  PAYMENT_SUCCESS-URL-TEMPLATE: "http://order:8282/success?customerID=%s&orderID=%s"
+
+  STOCK_SERVICE-NAME: "stock"
+  STOCK_GRPC-ADDR: "0.0.0.0:5003"
+  STOCK_ADMIN-ADDR: "0.0.0.0:8286"
+  STOCK_SERVER-TO-RUN: "grpc"
+
+  KITCHEN_SERVICE-NAME: "kitchen"
+  KITCHEN_COOK-DURATION: "5s"
+  KITCHEN_ADMIN-ADDR: "0.0.0.0:8285"

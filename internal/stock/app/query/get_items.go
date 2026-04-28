@@ -4,8 +4,7 @@ import (
 	"context"
 
 	"github.com/Nicknamezz00/gorder-v2/common/decorator"
-	domain "github.com/Nicknamezz00/gorder-v2/stock/domain/stock"
-	"github.com/Nicknamezz00/gorder-v2/stock/entity"
+	"github.com/Nicknamezz00/gorder-v2/stock/domain/stock"
 	"github.com/sirupsen/logrus"
 )
 
@@ -13,31 +12,27 @@ type GetItems struct {
 	ItemIDs []string
 }
 
-type GetItemsHandler decorator.QueryHandler[GetItems, []*entity.Item]
+type GetItemsHandler decorator.QueryHandler[GetItems, []*stock.Item]
 
 type getItemsHandler struct {
-	stockRepo domain.Repository
+	repo stock.Repository
 }
 
 func NewGetItemsHandler(
-	stockRepo domain.Repository,
+	repo stock.Repository,
 	logger *logrus.Entry,
 	metricClient decorator.MetricsClient,
 ) GetItemsHandler {
-	if stockRepo == nil {
-		panic("nil stockRepo")
+	if repo == nil {
+		panic("nil stock repository")
 	}
-	return decorator.ApplyQueryDecorators[GetItems, []*entity.Item](
-		getItemsHandler{stockRepo: stockRepo},
+	return decorator.ApplyQueryDecorators[GetItems, []*stock.Item](
+		getItemsHandler{repo: repo},
 		logger,
 		metricClient,
 	)
 }
 
-func (g getItemsHandler) Handle(ctx context.Context, query GetItems) ([]*entity.Item, error) {
-	items, err := g.stockRepo.GetItems(ctx, query.ItemIDs)
-	if err != nil {
-		return nil, err
-	}
-	return items, nil
+func (h getItemsHandler) Handle(ctx context.Context, q GetItems) ([]*stock.Item, error) {
+	return h.repo.GetItems(ctx, q.ItemIDs)
 }
